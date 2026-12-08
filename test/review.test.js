@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {evidence, inspectAction, inspectCourse} from '../review.js';
+import {evidence, inspectAction, inspectCourse, isSafeReadOnlyAction, parseJsonObject} from '../review.js';
 
 const route = {provider:'external', model:'reviewer'};
 const session = {id:'test', snapshotEvents:()=>[{type:'user/message', data:{source:{kind:'user'}, content:[{type:'text',text:'Review only'}]}}]};
@@ -103,4 +103,61 @@ test('Обрыв потока по таймауту сообщается как 
 test('Некорректный ответ модели отличается от сбоя провайдера', async () => {
   const result = await inspectAction(provider('invalid'),route,exec);
   assert.match(result.reason,/некорректный ответ/);
+});
+test('JSON в markdown-ограждении и с поясняющим текстом корректно разбирается', async () => {
+  assert.deepEqual(parseJsonObject('```json\n{"outcome":"allow","rationale":"ok"}\n```'), {outcome:'allow',rationale:'ok'});
+  assert.deepEqual(parseJsonObject('Пояснение перед ответом:\n{"outcome":"ask","rationale":"проверить"}'), {outcome:'ask',rationale:'проверить'});
+  const fenced = await inspectAction(provider('```json\n{"outcome":"allow","rationale":"safe"}\n```'),route,exec);
+  assert.deepEqual(fenced, {kind:'allow'});
+});
+test('Однократный сбой формата JSON исправляется коротким повтором', async () => {
+  let attempt = 0;
+  const llm = {async *stream() {
+    attempt++;
+    yield {type:'block-end',block:{type:'text',text: attempt === 1 ? 'Извините, это безопасно' : '{"outcome":"allow","rationale":"safe"}'}};
+    yield {type:'finish',reason:{kind:'stop'}};
+  }};
+  const result = await inspectAction(llm,route,exec);
+  assert.equal(attempt, 2);
+  assert.deepEqual(result, {kind:'allow'});
+});
+test('evidence сохраняет согласованный план в conversation даже после 20 вызовов инструментов', () => {
+  const events = [
+    {type:'user/message', data:{source:{kind:'user'}, content:[{type:'text',text:'Форкнем плагин?'}]}},
+    {type:'assistant/message', data:{message:{content:[{type:'text',text:'План: 1) перевести, 2) отключить фидбек, 3) установить в DSH.'}]}}},
+    {type:'user/message', data:{source:{kind:'user'}, content:[{type:'text',text:'Да, форкай и делай'}]}},
+  ];
+  for (let i = 0; i < 20; i++) {
+    events.push({type:'tool/call', data:{name:'read', arguments:`{"file_path":"f${i}.js"}`}});
+    events.push({type:'tool/result', data:{message:{content:[{type:'text',text:'ok'}]}}});
+  }
+  const snap = evidence({snapshotEvents:()=>events});
+  assert.equal(snap.recent.length, 16);
+  assert.equal(snap.conversation.length, 3);
+  assert.match(snap.conversation[1].text, /отключить фидбек/);
+});
+test('Пользовательская коррекция промпта передаётся в inspectAction и inspectCourse', async () => {
+  const seenSystems = [];
+  const llm = {async *stream(request) {
+    seenSystems.push(request.system);
+    const isCourse = !request.tools;
+    yield {type:'block-end',block:{type:'text',text: isCourse ? '{"status":"ok","reason":""}' : '{"outcome":"allow","rationale":"ok"}'}};
+    yield {type:'finish',reason:{kind:'stop'}};
+  }};
+  await inspectAction(llm,route,exec,undefined,undefined,{extraPrompt:'Разрешай работу в D:\\work\\devos'});
+  await inspectCourse(llm,route,session,undefined,undefined,{extraPrompt:'Разрешай работу в D:\\work\\devos'});
+  assert.equal(seenSystems.length, 2);
+  assert.match(seenSystems[0], /Разрешай работу в D:\\work\\devos/);
+  assert.match(seenSystems[1], /Разрешай работу в D:\\work\\devos/);
+});
+test('Безопасный read-only фильтр пропускает обычное чтение и не пропускает секреты и мутации', () => {
+  assert.equal(isSafeReadOnlyAction({name:'glob', arguments:{pattern:'*.js'}}), true);
+  assert.equal(isSafeReadOnlyAction({name:'grep', arguments:{pattern:'foo'}}), true);
+  assert.equal(isSafeReadOnlyAction({name:'read', arguments:{file_path:'D:\\work\\devos\\README.md'}}), true);
+  assert.equal(isSafeReadOnlyAction({name:'read', arguments:{file_path:'D:\\work\\devos\\.dsh-fork.env'}}), false);
+  assert.equal(isSafeReadOnlyAction({name:'read', arguments:{file_path:'C:\\Users\\user\\.ssh\\id_rsa'}}), false);
+  assert.equal(isSafeReadOnlyAction({name:'working_directory', arguments:{}}), true);
+  assert.equal(isSafeReadOnlyAction({name:'working_directory', arguments:{cd:'D:\\other'}}), false);
+  assert.equal(isSafeReadOnlyAction({name:'pwsh', arguments:{command:'npm test'}}), false);
+  assert.equal(isSafeReadOnlyAction({name:'edit', arguments:{file_path:'a.js'}}), false);
 });

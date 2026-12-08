@@ -325,12 +325,16 @@ window.__ModuleLoader__.load({id: 'dsh-guardian', factory: require => {
       loadCatalog();
       return () => {active=false;};
     },[attempt]);
-    // Сохраняет оба поля одной редакцией; при конфликте показывает актуальный выбор.
+    // Сохраняет все поля одной редакцией; при конфликте показывает актуальный выбор.
     async function save() {
       setBusy(true);setError('');
       try {
         const {enabled,provider,model} = draft;
-        const res = await fetcher(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled,provider,model,revision:saved.revision})});
+        const extraPrompt = typeof draft.extraPrompt === 'string' ? draft.extraPrompt : '';
+        const courseEnabled = draft.courseEnabled !== false;
+        const skipSafeReadOnly = draft.skipSafeReadOnly !== false;
+        const res = await fetcher(url,{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({enabled,provider,model,extraPrompt,courseEnabled,skipSafeReadOnly,revision:saved.revision})});
         if(res.status===409){
           const fresh=await fetcher(url,{method:'GET'});if(!fresh.ok) throw Error();
           const value=await fresh.json();setSaved(value);setDraft(value);
@@ -342,7 +346,16 @@ window.__ModuleLoader__.load({id: 'dsh-guardian', factory: require => {
       finally {setBusy(false);}
     }
     const selected = draft?.model ? JSON.stringify([draft.provider,draft.model]) : '';
-    const dirty = draft && (draft.model!==saved.model || draft.provider!==saved.provider || draft.enabled!==saved.enabled);
+    const savedPrompt = typeof saved?.extraPrompt === 'string' ? saved.extraPrompt : '';
+    const draftPrompt = typeof draft?.extraPrompt === 'string' ? draft.extraPrompt : '';
+    const savedCourse = saved?.courseEnabled !== false;
+    const draftCourse = draft?.courseEnabled !== false;
+    const savedSkipReadOnly = saved?.skipSafeReadOnly !== false;
+    const draftSkipReadOnly = draft?.skipSafeReadOnly !== false;
+    const dirty = draft && (
+      draft.model!==saved.model || draft.provider!==saved.provider || draft.enabled!==saved.enabled ||
+      draftPrompt!==savedPrompt || draftCourse!==savedCourse || draftSkipReadOnly!==savedSkipReadOnly
+    );
     return h('section',{className:'guardian-defaults'},h('h3',null,'Guardian'),
       h('label',null,label('Модель надзора по умолчанию','Default reviewer model'),
         h(ModelSelect,{value:selected,disabled:busy || !draft || !groups?.length,onChange:e=>{
@@ -351,13 +364,28 @@ window.__ModuleLoader__.load({id: 'dsh-guardian', factory: require => {
         selected && !groups?.some(g=>g.id===draft.provider && g.models.some(m=>m.id===draft.model)) && h('option',{value:selected,disabled:true},draft.model),
         ...(groups ?? []).map(g=>h('optgroup',{key:g.id,label:g.name ?? g.id},g.models.map(m=>
           h('option',{key:m.id,value:JSON.stringify([g.id,m.id])},m.name ?? m.id)))))),
-      h('label',null,h('input',{type:'checkbox',role:'switch',checked:draft?.enabled ?? false,disabled:busy || !draft,
+      h('label',{className:'guardian-defaults-check'},h('input',{type:'checkbox',role:'switch',checked:draft?.enabled ?? false,disabled:busy || !draft,
         onChange:e=>setDraft({...draft,enabled:e.target.checked})}), ' ',label('Включать надзор в новых чатах','Enable supervision in new chats')),
+      h('label',{className:'guardian-defaults-check'},h('input',{type:'checkbox',role:'switch',checked:draftSkipReadOnly,disabled:busy || !draft,
+        onChange:e=>setDraft({...draft,skipSafeReadOnly:e.target.checked})}), ' ',label('Пропускать безопасные read-only вызовы (read, glob, grep и др.)','Skip safe read-only tool calls (read, glob, grep, etc.)')),
+      h('label',{className:'guardian-defaults-check'},h('input',{type:'checkbox',role:'switch',checked:draftCourse,disabled:busy || !draft,
+        onChange:e=>setDraft({...draft,courseEnabled:e.target.checked})}), ' ',label('Фоновый контроль курса агента','Background agent trajectory check')),
+      h('div',{className:'guardian-prompt-field'},
+        h('div',{className:'guardian-prompt-head'},
+          h('label',{htmlFor:'guardian-extra-prompt'},label('Коррекция основного промпта','Main prompt adjustments')),
+          h('small',null,`${draftPrompt.length} / 4000`),
+          draftPrompt !== '' && h('button',{type:'button',className:'guardian-prompt-clear',disabled:busy || !draft,
+            onClick:()=>setDraft({...draft,extraPrompt:''})},label('Очистить','Clear'))),
+        h('textarea',{id:'guardian-extra-prompt',rows:5,maxLength:4000,disabled:busy || !draft,value:draftPrompt,
+          placeholder:label('Например: разрешай работу в каталоге D:\\work\\devos; не запрашивай подтверждение для npm test, npm ci и git commit/push в рабочих форках.','Example: allow edits inside D:\\work\\devos; allow npm test and git commit/push in working forks without asking.'),
+          onChange:e=>setDraft({...draft,extraPrompt:e.target.value})}),
+        h('small',null,label('Эти правила дополняют базовую политику проверки действий и контроля курса и действуют сразу во всех чатах. Базовый JSON-формат ответа и критические запреты сохраняются автоматически.','These instructions extend the default action and trajectory policies across all chats immediately. The JSON response format and critical safety bans remain enforced.'))),
       draft?.enabled && !selected && h('small',null,label('Для включения надзора выберите модель.','Choose a model to enable supervision.')),
       groups?.length===0 && h('small',{role:'status'},catalogError ? label('Ошибка каталога DSH: ','DSH catalog error: ')+catalogError : label('Каталог DSH не содержит доступных моделей.','The DSH catalog has no available models.')),
       error && h('small',{role:'alert'},error),
-      ((!saved && error) || groups?.length===0) && h('button',{type:'button',disabled:busy,onClick:()=>{setError('');setGroups(null);retry();}},label('Обновить','Reload')),
-      h('button',{type:'button',disabled:busy || !dirty || (draft.enabled && !selected),onClick:save},busy ? label('Сохранение…','Saving…') : label('Сохранить','Save')));
+      h('div',{className:'guardian-defaults-actions'},
+        ((!saved && error) || groups?.length===0) && h('button',{type:'button',disabled:busy,onClick:()=>{setError('');setGroups(null);retry();}},label('Обновить','Reload')),
+        h('button',{type:'button',disabled:busy || !dirty || (draft.enabled && !selected),onClick:save},busy ? label('Сохранение…','Saving…') : label('Сохранить','Save'))));
   }
 
   // Встраивает щит и переключатель в штатную панель под редактором сообщения.
@@ -370,6 +398,7 @@ window.__ModuleLoader__.load({id: 'dsh-guardian', factory: require => {
       style.textContent += `.guardian-panel header{position:relative}.guardian-info-popup{position:absolute;z-index:2;top:calc(100% + 4px);inset-inline:0;box-sizing:border-box;padding:12px 36px 12px 12px;border:1px solid var(--dsw-alias-border-l3);border-radius:9px;background:Canvas;background:rgb(from var(--dsw-specific-menu,Canvas) r g b / 1);box-shadow:var(--dsw-elevation-prominent)}.guardian-panel header .guardian-info-popup button{position:absolute;right:4px;top:4px;width:26px;height:26px;font-size:18px}`;
       style.textContent += `.guardian-count-row{display:flex;align-items:center;justify-content:space-between}.guardian-history-count{font-weight:700!important}.guardian-history-window{position:fixed;inset:0;margin:auto;width: min(440px,calc(100vw - 32px));max-height:75vh;overflow:auto;box-sizing:border-box;padding:16px;border:1px solid var(--dsw-alias-border-l3);border-radius:12px;background:Canvas;background:rgb(from var(--dsw-specific-menu,Canvas) r g b / 1);color:inherit;font:inherit;box-shadow:var(--dsw-elevation-prominent)}.guardian-history-window::backdrop{background:rgb(0 0 0 / .4)}`;
       style.textContent += `[data-chat-node-key]:has(> .guardian-event-marker){position:relative;box-sizing:border-box;border-inline-start:4px solid var(--dsw-alias-label-link,Highlight);padding-inline-start:30px;min-height:26px}.guardian-event-marker{position:absolute;inset-inline-start:4px;top:2px;color:var(--dsw-alias-label-primary,CanvasText);scroll-margin-block:32px;outline:none}`;
+      style.textContent += `.guardian-defaults{display:flex;flex-direction:column;gap:10px}.guardian-defaults-check{display:flex;align-items:center;gap:8px;cursor:pointer}.guardian-prompt-field{display:flex;flex-direction:column;gap:6px;margin-top:4px}.guardian-prompt-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.guardian-prompt-head label{font-weight:600;margin-inline-end:auto}.guardian-prompt-head small{opacity:.75}.guardian-prompt-clear{background:none;border:1px solid var(--dsw-alias-border-l3,#666);border-radius:6px;padding:2px 8px;color:inherit;font:inherit;cursor:pointer}.guardian-prompt-field textarea{width:100%;min-height:96px;box-sizing:border-box;padding:8px 10px;border:1px solid var(--dsw-alias-border-l3,#666);border-radius:6px;background:var(--dsw-specific-menu,Canvas);color:inherit;font:inherit;resize:vertical;line-height:1.45}.guardian-defaults-actions{display:flex;align-items:center;gap:8px;margin-top:4px}`;
       document.head.appendChild(style);
       return () => style.remove();
     });

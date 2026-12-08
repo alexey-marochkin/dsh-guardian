@@ -68,4 +68,21 @@ test('Настройки плагина задают модель и надзо�
     const chat = await (await reopened.request('settings?session='+id)).json();
     assert.deepEqual([chat.provider,chat.model,chat.enabled],['p','m',expected]);
   }
+  // Сохранение пользовательской коррекции промпта и флагов оптимизации.
+  const tuned = await reopened.request('defaults', {
+    ...saved,
+    extraPrompt: 'Разрешай npm test в рабочих форках',
+    courseEnabled: false,
+    skipSafeReadOnly: false,
+  });
+  assert.equal(tuned.status, 200);
+  const tunedBody = await tuned.json();
+  assert.equal(tunedBody.extraPrompt, 'Разрешай npm test в рабочих форках');
+  assert.equal(tunedBody.courseEnabled, false);
+  assert.equal(tunedBody.skipSafeReadOnly, false);
+  const reloaded = await mount();
+  const afterReload = await (await reloaded.request('defaults')).json();
+  assert.equal(afterReload.extraPrompt, 'Разрешай npm test в рабочих форках');
+  assert.equal(afterReload.courseEnabled, false);
+  assert.equal(afterReload.skipSafeReadOnly, false);
 });

@@ -1,13 +1,33 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { z } from 'zod';
-import { inspectAction, inspectCourse } from './review.js';
+import { inspectAction, inspectCourse, isSafeReadOnlyAction, isSensitivePath, MAX_EXTRA_PROMPT_CHARS } from './review.js';
 import { foldHistory, toolTrigger, registerHistory } from './history.js';
 
 export const inject = ['llm', 'connection', 'sessions', 'sessionProjections', 'fs', 'workingDirectory'];
+
+// Сравнивает два замечания контроля курса, чтобы не спамить похожими вбросами в одном ходе.
+export function isDuplicateNotice(candidate, previousNotices) {
+  const normalize = text => String(text ?? '').toLowerCase().replace(/[^\p{L}\p{N}\s]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  const norm = normalize(candidate);
+  if (!norm) return true;
+  const wordsOf = text => new Set(text.split(' ').filter(w => w.length >= 3));
+  const candWords = wordsOf(norm);
+  for (const prev of previousNotices) {
+    const prevNorm = normalize(prev);
+    if (prevNorm === norm) return true;
+    const prevWords = wordsOf(prevNorm);
+    if (candWords.size >= 4 && prevWords.size >= 4) {
+      let overlap = 0;
+      for (const word of candWords) if (prevWords.has(word)) overlap++;
+      if (overlap / Math.min(candWords.size, prevWords.size) >= 0.65) return true;
+    }
+  }
+  return false;
+}
 
 // Хранит настройки чатов отдельно от истории и атомарно сохраняет каждую редакцию.
 export async function apply(ctx) {
@@ -20,7 +40,9 @@ export async function apply(ctx) {
   const directory = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-guardian');
   const states = new Map();
   const courses = new Map();
+  const courseTrackers = new Map();
   const empty = Object.freeze({enabled: false, provider: '', model: '', revision: 0});
+  const COURSE_TOOL_STEP_INTERVAL = 4;
 
   // Имя файла не содержит пользовательского ввода.
   function filename(id) {
@@ -43,6 +65,16 @@ export async function apply(ctx) {
     return states.get(id);
   }
 
+  // Глобальные параметры поведения (коррекция промпта и оптимизации) действуют сразу во всех чатах.
+  function globalPolicy() {
+    const defaults = state('');
+    return {
+      extraPrompt: typeof defaults.extraPrompt === 'string' ? defaults.extraPrompt : '',
+      courseEnabled: defaults.courseEnabled !== false,
+      skipSafeReadOnly: defaults.skipSafeReadOnly !== false,
+    };
+  }
+
   // Атомарно сохраняет настройки и счётчики одной сессии.
   function persist(id, updated) {
     mkdirSync(directory, {recursive: true, mode: 0o700});
@@ -53,9 +85,16 @@ export async function apply(ctx) {
   }
 
   // Возвращает интерфейсу статистику только выбранной пары провайдера и модели.
-  function view(record) {
+  function view(record, defaults = false) {
     const {byModel, toolHistory, ...config} = record;
-    return {...config, usage: byModel?.[JSON.stringify([config.provider, config.model])] ?? null};
+    const base = {...config, usage: byModel?.[JSON.stringify([config.provider, config.model])] ?? null};
+    if (!defaults) return base;
+    return {
+      ...base,
+      extraPrompt: typeof config.extraPrompt === 'string' ? config.extraPrompt : '',
+      courseEnabled: config.courseEnabled !== false,
+      skipSafeReadOnly: config.skipSafeReadOnly !== false,
+    };
   }
 
   // Относит последний отчёт каждого запроса к модели, которая выполняла проверку.
@@ -80,19 +119,38 @@ export async function apply(ctx) {
     courses.delete(id);
   }
 
+  function resetTracker(id) {
+    courseTrackers.set(id, {stepCount: 0, sentNotices: []});
+  }
+
+  function trackerOf(id) {
+    if (!courseTrackers.has(id)) resetTracker(id);
+    return courseTrackers.get(id);
+  }
+
   // Пределы содержимого, которое надзорная модель может прочитать из одного скрипта.
   const SCRIPT_MAX_BYTES = 256 * 1024;
   const SCRIPT_MAX_CHARS = 60000;
 
-  // Возвращает чтение текстового файла, ограниченное рабочей папкой сессии.
+  // Возвращает чтение текстового файла в пределах рабочей папки сессии или явно указанного каталога проверяемого вызова.
   async function makeScriptReader(ctx, exec) {
     const signal = exec.signal;
     const cwd = exec.agent ? await ctx.workingDirectory.ensure(exec.agent, signal) : undefined;
-    const root = cwd !== undefined ? await ctx.fs.resolve(cwd, {signal}) : undefined;
+    const roots = [];
+    if (cwd !== undefined) roots.push(await ctx.fs.resolve(cwd, {signal}));
+    const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+    for (const candidate of [args.workdir, typeof args.file_path === 'string' ? dirname(args.file_path) : undefined]) {
+      if (typeof candidate !== 'string' || !candidate.trim()) continue;
+      try {
+        const resolved = await ctx.fs.resolve(candidate.trim(), {cwd, signal});
+        if (!roots.some(root => ctx.fs.contains(root, resolved))) roots.push(resolved);
+      } catch { /* игнорируем некорректный путь аргумента */ }
+    }
     return async (path) => {
-      if (root === undefined) throw Error('Рабочая папка сессии недоступна');
+      if (roots.length === 0) throw Error('Рабочая папка сессии недоступна');
+      if (isSensitivePath(path)) throw Error(`Чтение потенциально секретного файла запрещено: ${path}`);
       const target = await ctx.fs.resolve(path, {cwd, signal});
-      if (!ctx.fs.contains(root, target)) throw Error(`Файл вне рабочей папки: ${path}`);
+      if (!roots.some(root => ctx.fs.contains(root, target))) throw Error(`Файл вне рабочей папки: ${path}`);
       const info = await ctx.fs.stat(target, signal);
       if (info === undefined) throw Error(`Файл не найден: ${path}`);
       if (info.type !== 'file') throw Error(`Не файл: ${path}`);
@@ -107,20 +165,45 @@ export async function apply(ctx) {
     const id = defaults ? '' : new URL(request.url).searchParams.get('session');
     if ((!defaults && !id) || id.length > 256) return new Response(null, {status: 400});
     const previous = state(id);
-    if (request.method === 'GET') return Response.json(view(previous), {headers: {'Cache-Control':'no-store'}});
+    if (request.method === 'GET') return Response.json(view(previous, defaults), {headers: {'Cache-Control':'no-store'}});
     if (!request.headers.get('content-type')?.startsWith('application/json')) return new Response(null, {status: 415});
     const body = await request.json();
     if (typeof body.enabled !== 'boolean' || typeof body.provider !== 'string' || typeof body.model !== 'string' ||
         body.model.length > 512 || body.provider.length > 512) return new Response(null, {status: 400});
+    let extraFields = {};
+    if (defaults) {
+      if (body.extraPrompt !== undefined && (typeof body.extraPrompt !== 'string' || body.extraPrompt.length > MAX_EXTRA_PROMPT_CHARS)) {
+        return new Response(null, {status: 400});
+      }
+      if (body.courseEnabled !== undefined && typeof body.courseEnabled !== 'boolean') return new Response(null, {status: 400});
+      if (body.skipSafeReadOnly !== undefined && typeof body.skipSafeReadOnly !== 'boolean') return new Response(null, {status: 400});
+      extraFields = {
+        extraPrompt: body.extraPrompt !== undefined ? body.extraPrompt : (typeof previous.extraPrompt === 'string' ? previous.extraPrompt : ''),
+        courseEnabled: body.courseEnabled !== undefined ? body.courseEnabled : previous.courseEnabled !== false,
+        skipSafeReadOnly: body.skipSafeReadOnly !== undefined ? body.skipSafeReadOnly : previous.skipSafeReadOnly !== false,
+      };
+    }
     if (body.enabled || body.provider !== previous.provider || body.model !== previous.model) {
       const models = await ctx.llm.listModels(body.provider);
       if (!models.some(m => m.id === body.model)) return new Response(null, {status: 422});
     }
     if (state(id).revision !== body.revision) return new Response(null, {status: 409});
-    const updated = {...state(id), enabled: body.enabled, provider: body.provider, model: body.model, revision: body.revision + 1, ...(defaults ? {since: Date.now()} : {})};
+    const updated = {
+      ...state(id),
+      enabled: body.enabled,
+      provider: body.provider,
+      model: body.model,
+      revision: body.revision + 1,
+      ...extraFields,
+      ...(defaults ? {since: Date.now()} : {}),
+    };
     persist(id, updated);
-    cancelCourse(id);
-    return Response.json(view(updated));
+    if (defaults) {
+      for (const sessionId of courses.keys()) cancelCourse(sessionId);
+    } else {
+      cancelCourse(id);
+    }
+    return Response.json(view(updated, defaults));
   }
 
   registerHistory(ctx, history, id => state(id).toolHistory ?? []);
@@ -144,13 +227,23 @@ export async function apply(ctx) {
   });
   ctx.on('session/event', (session, event) => {
     if (event.type === 'turn/end' || event.type === 'turn/start' ||
-        (event.type === 'user/message' && event.data.source?.kind === 'user')) cancelCourse(session.id);
+        (event.type === 'user/message' && event.data.source?.kind === 'user')) {
+      cancelCourse(session.id);
+      if (event.type === 'turn/start' || event.type === 'user/message') resetTracker(session.id);
+    }
     if (event.type !== 'assistant/message') return;
     const route = state(session.id);
-    if (!route.enabled) return;
+    const policy = globalPolicy();
+    if (!route.enabled || !policy.courseEnabled) return;
+    const blocks = Array.isArray(event.data?.message?.content) ? event.data.message.content : [];
+    const hasVisibleText = blocks.some(b => b?.type === 'text' && typeof b.text === 'string' && b.text.trim() !== '');
+    const tracker = trackerOf(session.id);
+    tracker.stepCount += 1;
+    // Не дёргаем контроль курса на каждом промежуточном tool-call шаге без текста.
+    if (!hasVisibleText && tracker.stepCount % COURSE_TOOL_STEP_INTERVAL !== 0) return;
     cancelCourse(session.id);
     const controller = new AbortController();
-    const result = inspectCourse(ctx.llm, route, session, controller.signal, recorder(session.id, route)).catch(() => '');
+    const result = inspectCourse(ctx.llm, route, session, controller.signal, recorder(session.id, route), {extraPrompt: policy.extraPrompt}).catch(() => '');
     courses.set(session.id, {controller, result});
   });
   ctx.on('agent/pre-step', async ({agent, signal}, next) => {
@@ -162,6 +255,9 @@ export async function apply(ctx) {
     if (signal.aborted || courses.get(id) !== pending) return decision;
     courses.delete(id);
     if (!reason) return decision;
+    const tracker = trackerOf(id);
+    if (isDuplicateNotice(reason, tracker.sentNotices)) return decision;
+    tracker.sentNotices.push(reason);
     const notice = createUserMessage({source: {kind:'dsh-guardian', form:'notice', summary:'Guardian'},
       content: [{type:'text', text:'Guardian: ' + reason}]});
     return {...decision, messages: [...decision.messages, notice]};
@@ -172,9 +268,12 @@ export async function apply(ctx) {
     if (!id || prior.kind === 'deny') return prior;
     const route = state(id);
     if (!route.enabled) return prior;
+    const policy = globalPolicy();
+    // Заведомо безопасные read-only инструменты пропускаем без лишнего запроса к модели надзора.
+    if (prior.kind === 'allow' && policy.skipSafeReadOnly && isSafeReadOnlyAction(exec)) return prior;
     let reader;
     try { reader = await makeScriptReader(ctx, exec); } catch { reader = undefined; }
-    const review = await inspectAction(ctx.llm, route, exec, recorder(id, route), reader);
+    const review = await inspectAction(ctx.llm, route, exec, recorder(id, route), reader, {extraPrompt: policy.extraPrompt});
     let decision;
     if (exec.signal?.aborted || route.revision !== state(id).revision) {
       decision = {kind:'deny', reason:'Проверка Guardian прервана.'};
@@ -192,6 +291,6 @@ export async function apply(ctx) {
     } catch { console.warn('[dsh-guardian] Не удалось сохранить срабатывание'); }
     return decision;
   }, {prepend: true});
-  ctx.on('session/disposed', session => { cancelCourse(session.id); states.delete(session.id); });
-  ctx.on('dispose', () => { for (const id of courses.keys()) cancelCourse(id); });
+  ctx.on('session/disposed', session => { cancelCourse(session.id); courseTrackers.delete(session.id); states.delete(session.id); });
+  ctx.on('dispose', () => { for (const id of courses.keys()) cancelCourse(id); courseTrackers.clear(); });
 }

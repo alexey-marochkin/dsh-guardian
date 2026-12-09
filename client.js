@@ -1,4 +1,4 @@
-window.__ModuleLoader__.load({id: 'dsh-guardian', factory: require => {
+window.__ModuleLoader__.load({id: '@devos-dsh/dsh-guardian', factory: require => {
   const React = require('react');
   const h = React.createElement;
   const {createPortal} = require('react-dom');
@@ -402,7 +402,7 @@ window.__ModuleLoader__.load({id: 'dsh-guardian', factory: require => {
       document.head.appendChild(style);
       return () => style.remove();
     });
-    ctx.inject(['remote','remote.session'], scope=>scope.slots.inject('plugins.bundle.config',()=>scope.slots.register({name:'plugins.bundle.config',id:'dsh-guardian',key:'dsh-guardian'},()=>h(Defaults,{remote:scope.remote}))));
+    ctx.inject(['remote','remote.session'], scope=>scope.slots.inject('plugins.bundle.config',()=>scope.slots.register({name:'plugins.bundle.config',id:'dsh-guardian',key:'@devos-dsh/dsh-guardian'},()=>h(Defaults,{remote:scope.remote}))));
     ctx.inject(['modelDirectories','sessions','uiConversation'], scope => scope.slots.inject('conversation.composer.dock', () => scope.slots.register({
       name:'conversation.composer.dock', id:'dsh-guardian', order:3,
       inject:sessionId=>({sessionId,directory:scope.modelDirectories.directoryFor(sessionId),

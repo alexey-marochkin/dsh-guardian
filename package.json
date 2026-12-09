@@ -1,17 +1,64 @@
 {
-  "name": "dsh-guardian",
+  "name": "@devos-dsh/dsh-guardian",
   "icon": "./icon.svg",
   "version": "0.3.0",
   "description": "Надзор за действиями агента в DeepSeek Harness: проверка вызовов инструментов, согласование и история срабатываний.",
-  "repository": { "type": "git", "url": "git+https://github.com/alexey-marochkin/dsh-guardian.git" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alexey-marochkin/dsh-guardian.git"
+  },
   "type": "module",
   "license": "Apache-2.0",
   "main": "index.js",
-  "exports": { ".": "./index.js", "./client": "./client.js", "./package.json": "./package.json", "./cordis.patch.yml": "./cordis.patch.yml", "./locale/*.json": "./locale/*.json", "./icon": "./icon.svg" },
-  "files": ["index.js", "history.js", "review.js", "client.js", "upstream", "cordis.patch.yml", "README.md", "icon.svg", "locale", "docs"],
-  "engines": { "dsh": ">=0.2.2-rc.3" },
-  "scripts": { "test": "node --test" },
-  "dependencies": { "zod": "4.6.6" },
-  "peerDependencies": { "@deepseek-ai/dsh-llm": ">=0.2.2-rc.3" },
-  "dsh": { "bundle": { "patch": "./cordis.patch.yml" }, "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-ui-model-selection", "@deepseek-ai/dsh-client-connection"] } }
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "history.js",
+    "review.js",
+    "client.js",
+    "upstream",
+    "cordis.patch.yml",
+    "README.md",
+    "icon.svg",
+    "locale",
+    "docs"
+  ],
+  "engines": {
+    "dsh": ">=0.2.2-rc.3 <0.4.0-0"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "dependencies": {
+    "zod": "4.6.6"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.3"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-connection"
+      ]
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://devos.aicent.ru/dsh-plugins/dsh-guardian/",
+  "bugs": {
+    "url": "https://github.com/alexey-marochkin/dsh-guardian/issues"
+  }
 }

@@ -36,7 +36,23 @@ export function registerHistory(ctx, history, toolsFor) {
         // Для выгруженной сессии нужна подготовка журнала; не выдаём частичную историю за полную.
         const query = ctx.get('sessionQuery');
         if (!query) return new Response(null, {status:503});
-        notices = await query.inspectSession(id, session => history.stateOf(session).notices, request.signal);
+        if (typeof query.inspectSession === 'function') {
+          notices = await query.inspectSession(id, session => history.stateOf(session).notices, request.signal);
+        } else if (typeof query.observeSession === 'function') {
+          const observed = await query.observeSession(id, {signal: request.signal, projectionMode: 'none'});
+          try {
+            const events = Array.isArray(observed.events)
+              ? observed.events
+              : (observed.cursor >= 0 && typeof observed.data?.readEvents === 'function'
+                  ? await observed.data.readEvents(0, observed.cursor + 1)
+                  : []);
+            notices = events.reduce(foldHistory, {assistant:null, calls:[], notices:[]}).notices;
+          } finally {
+            observed?.[Symbol.dispose]?.();
+          }
+        } else {
+          return new Response(null, {status:503});
+        }
       }
       return Response.json(historyRows(notices, toolsFor(id)), {headers:{'Cache-Control':'no-store'}});
     } catch (error) {

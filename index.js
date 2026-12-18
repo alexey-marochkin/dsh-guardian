@@ -29,6 +29,14 @@ export function isDuplicateNotice(candidate, previousNotices) {
   return false;
 }
 
+// Отличает дочернюю сессию субагента от самостоятельных пользовательских ответвлений (fork, side, rewind).
+export function isSubagentHeader(header) {
+  if (!header?.parentSession) return false;
+  if (header.origin !== undefined) return header.origin === 'subagent';
+  if (typeof header.delegationDepth === 'number' && header.delegationDepth > 0) return true;
+  return header.isSeeded !== true;
+}
+
 // Хранит настройки чатов отдельно от истории и атомарно сохраняет каждую редакцию.
 export async function apply(ctx) {
   const seq = z.number().int().nonnegative();
@@ -65,6 +73,113 @@ export async function apply(ctx) {
     return states.get(id);
   }
 
+  // Настройки принадлежат основному чату; история и расход остаются у вызвавшей сессии.
+  function owner(id, session) {
+    if (!id) return id;
+    const seen = new Set();
+    while (!seen.has(id)) {
+      seen.add(id);
+      const liveHeader = (session ?? ctx.sessions?.get?.(id))?.header;
+      const parent = liveHeader !== undefined
+        ? (isSubagentHeader(liveHeader) ? liveHeader.parentSession : undefined)
+        : state(id).parentSession;
+      if (!parent) return id;
+      id = parent;
+      session = undefined;
+    }
+    throw Error('Циклическая связь родительских сессий Guardian');
+  }
+
+  // Читает заголовок выгруженной сессии без её активации.
+  async function readArchivedHeader(id, signal) {
+    const query = ctx.get?.('sessionQuery');
+    if (!query) return undefined;
+    try {
+      if (typeof query.observeSession === 'function') {
+        const observed = await query.observeSession(id, {signal, projectionMode: 'none'});
+        try { return observed?.header; }
+        finally { observed?.[Symbol.dispose]?.(); }
+      }
+      if (typeof query.inspectSession === 'function') {
+        return await query.inspectSession(id, session => session?.header, signal);
+      }
+    } catch { return undefined; }
+    return undefined;
+  }
+
+  // Разрешает корневой чат по живым и архивным заголовкам, кэшируя связь на диск и очищая ложные ссылки.
+  async function resolveOwner(id, session, signal) {
+    if (!id) return id;
+    const seen = new Set();
+    let currentId = id;
+    let currentSession = session;
+    while (!seen.has(currentId)) {
+      seen.add(currentId);
+      const saved = state(currentId);
+      const liveHeader = (currentSession ?? ctx.sessions?.get?.(currentId))?.header;
+      let archivedHeader;
+      let parent;
+      if (liveHeader !== undefined) {
+        parent = isSubagentHeader(liveHeader) ? liveHeader.parentSession : undefined;
+      } else {
+        archivedHeader = await readArchivedHeader(currentId, signal);
+        if (archivedHeader !== undefined) {
+          parent = isSubagentHeader(archivedHeader) ? archivedHeader.parentSession : undefined;
+        } else {
+          parent = saved.parentSession;
+        }
+      }
+      if (parent === currentId) throw Error('Циклическая связь родительских сессий Guardian');
+      if (parent) {
+        if (saved.parentSession !== parent) {
+          try { persist(currentId, {...saved, parentSession: parent}); } catch { /* игнорируем ошибку кэша */ }
+        }
+        currentId = parent;
+        currentSession = undefined;
+        continue;
+      }
+      if (saved.parentSession && (liveHeader !== undefined || archivedHeader !== undefined)) {
+        const {parentSession: _ignored, ...rest} = saved;
+        try { persist(currentId, rest); } catch { /* игнорируем ошибку очистки */ }
+      }
+      return currentId;
+    }
+    throw Error('Циклическая связь родительских сессий Guardian');
+  }
+
+  // Получает живую или выгруженную корневую сессию для передачи контекста пользователя в проверку субагента.
+  async function resolveRootSession(rootId, childId, signal) {
+    if (!rootId || rootId === childId) return undefined;
+    const live = ctx.sessions?.get?.(rootId);
+    if (live) return live;
+    const query = ctx.get?.('sessionQuery');
+    if (!query) return undefined;
+    try {
+      if (typeof query.observeSession === 'function') {
+        const observed = await query.observeSession(rootId, {signal, projectionMode: 'none'});
+        try {
+          const rawEvents = Array.isArray(observed.events)
+            ? observed.events
+            : (observed.cursor >= 0 && typeof observed.data?.readEvents === 'function'
+                ? await observed.data.readEvents(0, observed.cursor + 1)
+                : []);
+          const events = Array.isArray(rawEvents) ? [...rawEvents] : [];
+          return {id: rootId, header: observed.header, snapshotEvents: () => events};
+        } finally {
+          observed?.[Symbol.dispose]?.();
+        }
+      }
+      if (typeof query.inspectSession === 'function') {
+        return await query.inspectSession(rootId, s => s ? {
+          id: rootId,
+          header: s.header,
+          snapshotEvents: () => [...s.snapshotEvents()],
+        } : undefined, signal);
+      }
+    } catch { return undefined; }
+    return undefined;
+  }
+
   // Глобальные параметры поведения (коррекция промпта и оптимизации) действуют сразу во всех чатах.
   function globalPolicy() {
     const defaults = state('');
@@ -86,7 +201,7 @@ export async function apply(ctx) {
 
   // Возвращает интерфейсу статистику только выбранной пары провайдера и модели.
   function view(record, defaults = false) {
-    const {byModel, toolHistory, ...config} = record;
+    const {byModel, toolHistory, parentSession: _parentSession, ...config} = record;
     const base = {...config, usage: byModel?.[JSON.stringify([config.provider, config.model])] ?? null};
     if (!defaults) return base;
     return {
@@ -164,8 +279,17 @@ export async function apply(ctx) {
   async function settings(request, defaults = false) {
     const id = defaults ? '' : new URL(request.url).searchParams.get('session');
     if ((!defaults && !id) || id.length > 256) return new Response(null, {status: 400});
-    const previous = state(id);
-    if (request.method === 'GET') return Response.json(view(previous, defaults), {headers: {'Cache-Control':'no-store'}});
+    const ownerId = defaults ? '' : await resolveOwner(id, undefined, request.signal);
+    const inherited = !defaults && ownerId !== id;
+    const previous = state(ownerId);
+    if (request.method === 'GET') {
+      const payload = view({...previous, byModel: state(id).byModel}, defaults);
+      return Response.json(
+        defaults ? payload : {...payload, inherited, ...(inherited ? {ownerSession: ownerId} : {})},
+        {headers: {'Cache-Control': 'no-store'}}
+      );
+    }
+    if (inherited) return new Response('Настройки наследуются из основного чата.', {status: 403});
     if (!request.headers.get('content-type')?.startsWith('application/json')) return new Response(null, {status: 415});
     const body = await request.json();
     if (typeof body.enabled !== 'boolean' || typeof body.provider !== 'string' || typeof body.model !== 'string' ||
@@ -201,9 +325,15 @@ export async function apply(ctx) {
     if (defaults) {
       for (const sessionId of courses.keys()) cancelCourse(sessionId);
     } else {
-      cancelCourse(id);
+      for (const childId of [...courses.keys()]) {
+        const childOwner = await resolveOwner(childId, undefined, request.signal).catch(() => {
+          try { return owner(childId); } catch { return undefined; }
+        });
+        if (childOwner === id) cancelCourse(childId);
+      }
     }
-    return Response.json(view(updated, defaults));
+    const payload = view(updated, defaults);
+    return Response.json(defaults ? payload : {...payload, inherited: false});
   }
 
   registerHistory(ctx, history, id => state(id).toolHistory ?? []);
@@ -221,6 +351,23 @@ export async function apply(ctx) {
   }});
   // Фиксируем настройки при создании чата, сохраняя выбор ранее открытых сессий.
   ctx.on('session/created', session => {
+    const parentSession = session.header?.parentSession;
+    if (isSubagentHeader(session.header)) {
+      if (parentSession !== session.id) {
+        const current = state(session.id);
+        if (current.parentSession !== parentSession) persist(session.id, {...current, parentSession});
+      }
+      return;
+    }
+    if (parentSession) {
+      if (state(session.id) !== empty) return;
+      let source = empty;
+      try { source = state(owner(parentSession)); } catch { source = empty; }
+      if (source !== empty) {
+        persist(session.id, {enabled: source.enabled, provider: source.provider, model: source.model, revision: 0});
+        return;
+      }
+    }
     const defaults = state('');
     if (!defaults.model || session.header?.createdAt < defaults.since || state(session.id) !== empty) return;
     persist(session.id, {enabled: defaults.enabled, provider: defaults.provider, model: defaults.model, revision: 0});
@@ -232,9 +379,13 @@ export async function apply(ctx) {
       if (event.type === 'turn/start' || event.type === 'user/message') resetTracker(session.id);
     }
     if (event.type !== 'assistant/message') return;
-    const route = state(session.id);
     const policy = globalPolicy();
-    if (!route.enabled || !policy.courseEnabled) return;
+    if (!policy.courseEnabled) return;
+    let syncRootId = session.id;
+    try { syncRootId = owner(session.id, session); } catch { return; }
+    const unresolvedParent = syncRootId === session.id && isSubagentHeader(session.header) &&
+      !ctx.sessions?.get?.(session.header.parentSession) && !state(session.id).parentSession;
+    if (!unresolvedParent && !state(syncRootId).enabled) return;
     const blocks = Array.isArray(event.data?.message?.content) ? event.data.message.content : [];
     const hasVisibleText = blocks.some(b => b?.type === 'text' && typeof b.text === 'string' && b.text.trim() !== '');
     const tracker = trackerOf(session.id);
@@ -243,7 +394,16 @@ export async function apply(ctx) {
     if (!hasVisibleText && tracker.stepCount % COURSE_TOOL_STEP_INTERVAL !== 0) return;
     cancelCourse(session.id);
     const controller = new AbortController();
-    const result = inspectCourse(ctx.llm, route, session, controller.signal, recorder(session.id, route), {extraPrompt: policy.extraPrompt}).catch(() => '');
+    const result = (async () => {
+      const rootId = await resolveOwner(session.id, session, controller.signal);
+      const route = state(rootId);
+      if (!route.enabled) return '';
+      const rootSession = await resolveRootSession(rootId, session.id, controller.signal);
+      return await inspectCourse(
+        ctx.llm, route, session, controller.signal, recorder(session.id, route),
+        {extraPrompt: policy.extraPrompt, rootSession}
+      );
+    })().catch(() => '');
     courses.set(session.id, {controller, result});
   });
   ctx.on('agent/pre-step', async ({agent, signal}, next) => {
@@ -266,16 +426,18 @@ export async function apply(ctx) {
     const prior = await next();
     const id = exec.agent?.session?.id;
     if (!id || prior.kind === 'deny') return prior;
-    const route = state(id);
+    const rootId = await resolveOwner(id, exec.agent.session, exec.signal);
+    const route = state(rootId);
     if (!route.enabled) return prior;
     const policy = globalPolicy();
     // Заведомо безопасные read-only инструменты пропускаем без лишнего запроса к модели надзора.
     if (prior.kind === 'allow' && policy.skipSafeReadOnly && isSafeReadOnlyAction(exec)) return prior;
     let reader;
     try { reader = await makeScriptReader(ctx, exec); } catch { reader = undefined; }
-    const review = await inspectAction(ctx.llm, route, exec, recorder(id, route), reader, {extraPrompt: policy.extraPrompt});
+    const rootSession = await resolveRootSession(rootId, id, exec.signal);
+    const review = await inspectAction(ctx.llm, route, exec, recorder(id, route), reader, {extraPrompt: policy.extraPrompt, rootSession});
     let decision;
-    if (exec.signal?.aborted || route.revision !== state(id).revision) {
+    if (exec.signal?.aborted || route.revision !== state(rootId).revision) {
       decision = {kind:'deny', reason:'Проверка Guardian прервана.'};
     } else if (review.kind === 'ask' && ctx.get('approval') === undefined) {
       // Без канала подтверждения запрос к пользователю превратился бы в ложный отказ пользователя.

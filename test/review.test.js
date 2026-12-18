@@ -161,3 +161,42 @@ test('Безопасный read-only фильтр пропускает обыч�
   assert.equal(isSafeReadOnlyAction({name:'pwsh', arguments:{command:'npm test'}}), false);
   assert.equal(isSafeReadOnlyAction({name:'edit', arguments:{file_path:'a.js'}}), false);
 });
+test('evidence для субагента берёт latestUserRequest и conversation из основного чата, а поручение в delegatedTask', () => {
+  const rootSession = {
+    id:'root',
+    header:{cwd:'D:\\work\\project'},
+    snapshotEvents:()=>[
+      {type:'user/message', data:{source:{kind:'user'}, content:[{type:'text',text:'Почини сборку и запусти тесты'}]}},
+      {type:'assistant/message', data:{message:{content:[{type:'text',text:'План: правлю config.js и запускаю npm test'}]}}},
+      {type:'user/message', data:{source:{kind:'user'}, content:[{type:'text',text:'Согласен, делай'}]}},
+    ],
+  };
+  const subagentSession = {
+    id:'sub-1',
+    header:{},
+    inheritedEventCount:0,
+    snapshotEvents:()=>[
+      {type:'user/message', data:{source:{kind:'subagent'}, content:[{type:'text',text:'Запусти npm test'}]}},
+      {type:'assistant/message', data:{message:{content:[{type:'text',text:'Запускаю тесты'}]}}},
+      {type:'tool/call', data:{name:'pwsh', arguments:'{"command":"npm test"}'}},
+    ],
+  };
+  const snap = evidence(subagentSession, rootSession);
+  assert.equal(snap.cwd, 'D:\\work\\project');
+  assert.deepEqual(snap.latestUserRequest, {role:'user', text:'Согласен, делай'});
+  assert.equal(snap.conversation.length, 3);
+  assert.equal(snap.conversation[2].text, 'Согласен, делай');
+  assert.deepEqual(snap.delegatedTask, {role:'delegated-task', text:'Запусти npm test'});
+  assert.equal(snap.recent[0].role, 'context');
+
+  const forkedSub = {
+    id:'sub-fork',
+    header:{},
+    inheritedEventCount:1,
+    snapshotEvents:()=>[
+      {type:'user/message', data:{source:{kind:'subagent'}, content:[{type:'text',text:'Старое чужое поручение'}]}},
+      {type:'user/message', data:{source:{kind:'subagent'}, content:[{type:'text',text:'Актуальное поручение форка'}]}},
+    ],
+  };
+  assert.deepEqual(evidence(forkedSub, rootSession).delegatedTask, {role:'delegated-task', text:'Актуальное поручение форка'});
+});

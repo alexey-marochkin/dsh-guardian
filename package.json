@@ -1,7 +1,7 @@
 {
   "name": "@devos-dsh/dsh-guardian",
   "icon": "./icon.svg",
-  "version": "0.3.0",
+  "version": "0.3.2",
   "description": "Надзор за действиями агента в DeepSeek Harness: проверка вызовов инструментов, согласование и история срабатываний.",
   "repository": {
     "type": "git",

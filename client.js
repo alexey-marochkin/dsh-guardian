@@ -188,6 +188,7 @@ window.__ModuleLoader__.load({id: '@devos-dsh/dsh-guardian', factory: require =>
     const url = 'api/dsh-guardian/settings?session=' + encodeURIComponent(sessionId);
     const transport = globalThis.__DSH_TRANSPORT__?.fetch ?? globalThis.fetch.bind(globalThis);
     const failed = label('Не удалось обновить Guardian', 'Could not update Guardian');
+    const inherited = state?.inherited === true;
 
     React.useEffect(() => {
       if (busy) return;
@@ -198,9 +199,11 @@ window.__ModuleLoader__.load({id: '@devos-dsh/dsh-guardian', factory: require =>
         if (!abort.signal.aborted) setState(value);
       }).catch(() => { if (!abort.signal.aborted) setError(failed); });
       refresh();
-      const timer = open ? setInterval(refresh, 5000) : null;
+      const timer = (open || inherited) ? setInterval(() => {
+        if (open || document.visibilityState !== 'hidden') refresh();
+      }, 5000) : null;
       return () => { abort.abort(); clearInterval(timer); };
-    }, [url, open, busy]);
+    }, [url, open, busy, inherited]);
     React.useLayoutEffect(() => {
       if (!open) return;
       const node = panel.current;
@@ -224,7 +227,7 @@ window.__ModuleLoader__.load({id: '@devos-dsh/dsh-guardian', factory: require =>
       document.addEventListener('pointerdown', dismiss, true);
       document.addEventListener('keydown', escape, true);
       place();
-      node.querySelector('select')?.focus();
+      (node.querySelector('select:not(:disabled)') ?? node.querySelector('header button[aria-label]'))?.focus();
       window.addEventListener('resize', place);
       document.addEventListener('scroll', place, true);
       directory.load().catch(() => setError(label('Каталог моделей недоступен', 'Model catalog unavailable')));
@@ -233,24 +236,29 @@ window.__ModuleLoader__.load({id: '@devos-dsh/dsh-guardian', factory: require =>
 
     // Синхронизирует индикатор с подтверждённой конфигурацией хоста.
     async function save(change) {
+      if (state?.inherited) { setOpen('model'); return; }
       setBusy(true);
       setError('');
       try {
         const response = await transport(url, {method:'POST', headers:{'Content-Type':'application/json'},
           body:JSON.stringify({enabled:state.enabled, provider:state.provider, model:state.model, revision:state.revision, ...change})});
         if (!response.ok) {
+          const message = response.status === 403 ? (await response.text()).trim() : '';
           const fresh = await transport(url);
           if (fresh.ok) setState(await fresh.json());
-          throw Error();
+          throw Error(message);
         }
         setState(await response.json());
         if (open === 'enable') setOpen(null);
-      } catch { setError(failed); }
+      } catch (err) { setError(err?.message || failed); }
       finally { setBusy(false); }
     }
     const enabled = state?.enabled === true;
     const title = label('Модель надзора Guardian', 'Guardian reviewer model');
-    const status = state ? (enabled ? label('Включён','On') : label('Выключен','Off')) : '…';
+    const status = state
+      ? (enabled ? label('Включён','On') : label('Выключен','Off')) +
+        (inherited ? label(' (из основного чата)',' (from main chat)') : '')
+      : '…';
     const selected = state?.model ? JSON.stringify([state.provider,state.model]) : '';
     return h('span', {className:'devos-guardian'},
       h(Tooltip,{label:title,side:'top',delayMs:200,portal:true,disabled:!!open},
@@ -258,8 +266,9 @@ window.__ModuleLoader__.load({id: '@devos-dsh/dsh-guardian', factory: require =>
           guardianShield({'aria-hidden':true}))),
       h(Tooltip,{label:'Guardian · '+status,side:'top',delayMs:200,portal:true,disabled:!!open},
         h('button',{type:'button',role:'switch','aria-checked':enabled,'aria-label':label('Надзор Guardian','Guardian supervision'),
-          className:'guardian-switch', disabled:busy || !state,
-          onClick:()=>state.model ? save({enabled:!enabled}) : setOpen('enable')},
+          className:'guardian-switch' + (inherited ? ' is-inherited' : ''), disabled:busy || !state,
+          'aria-disabled': inherited || undefined,
+          onClick:()=> inherited ? setOpen(open ? null : 'model') : (state.model ? save({enabled:!enabled}) : setOpen('enable'))},
           h('svg',{'aria-hidden':true,width:30,height:18,viewBox:'0 0 30 18'},
             h('rect',{width:30,height:18,rx:9,fill:enabled?'#19794e':'#b54047'}),
             h('circle',{cx:enabled?21:9,cy:9,r:6,fill:'white'})))),
@@ -267,12 +276,19 @@ window.__ModuleLoader__.load({id: '@devos-dsh/dsh-guardian', factory: require =>
       error && !open && h('small',{role:'alert'},error),
       open && createPortal(h('section',{ref:panel,role:'dialog',className:'guardian-panel','aria-label':title},
         h(ModelHeader,{title,label,close:()=>{setOpen(null);shield.current?.focus();}}),
-        h(ModelSelect,{'aria-label':title,value:selected,disabled:busy || !state,onChange:e=>{
+        h(ModelSelect,{'aria-label':title,value:selected,disabled:busy || !state || inherited,onChange:e=>{
           const [provider,model]=JSON.parse(e.target.value);
           save(open === 'enable' ? {provider,model,enabled:true} : {provider,model});
         }},h('option',{value:'',disabled:true},label('Выберите модель','Select a model')),
+          selected && !catalog.groups.some(group=>group.id===state.provider && group.models.some(model=>model.id===state.model)) &&
+            h('option',{value:selected,disabled:true},state.provider ? `${state.provider} / ${state.model}` : state.model),
           ...catalog.groups.map(group=>h('optgroup',{key:group.id,label:group.name ?? group.id},
             group.models.map(model=>h('option',{key:model.id,value:JSON.stringify([group.id,model.id])},model.name ?? model.id))))),
+        inherited && h('p',{className:'guardian-inherited-note',role:'note'},
+          label(
+            'Настройки наследуются из основного чата. Статистика и история ниже относятся к этому субагенту.',
+            'Settings are inherited from the main chat. Usage and history below belong to this subagent.'
+          )),
         h('div',{className:'guardian-stat'},h('strong',null,label('Токены надзора','Supervision tokens')),
           h('small',null,label('Выбранная модель · текущий чат','Selected model · this chat')),
           state?.usage ? h('dl',null,...[
@@ -399,15 +415,21 @@ window.__ModuleLoader__.load({id: '@devos-dsh/dsh-guardian', factory: require =>
       style.textContent += `.guardian-count-row{display:flex;align-items:center;justify-content:space-between}.guardian-history-count{font-weight:700!important}.guardian-history-window{position:fixed;inset:0;margin:auto;width: min(440px,calc(100vw - 32px));max-height:75vh;overflow:auto;box-sizing:border-box;padding:16px;border:1px solid var(--dsw-alias-border-l3);border-radius:12px;background:Canvas;background:rgb(from var(--dsw-specific-menu,Canvas) r g b / 1);color:inherit;font:inherit;box-shadow:var(--dsw-elevation-prominent)}.guardian-history-window::backdrop{background:rgb(0 0 0 / .4)}`;
       style.textContent += `[data-chat-node-key]:has(> .guardian-event-marker){position:relative;box-sizing:border-box;border-inline-start:4px solid var(--dsw-alias-label-link,Highlight);padding-inline-start:30px;min-height:26px}.guardian-event-marker{position:absolute;inset-inline-start:4px;top:2px;color:var(--dsw-alias-label-primary,CanvasText);scroll-margin-block:32px;outline:none}`;
       style.textContent += `.guardian-defaults{display:flex;flex-direction:column;gap:10px}.guardian-defaults-check{display:flex;align-items:center;gap:8px;cursor:pointer}.guardian-prompt-field{display:flex;flex-direction:column;gap:6px;margin-top:4px}.guardian-prompt-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.guardian-prompt-head label{font-weight:600;margin-inline-end:auto}.guardian-prompt-head small{opacity:.75}.guardian-prompt-clear{background:none;border:1px solid var(--dsw-alias-border-l3,#666);border-radius:6px;padding:2px 8px;color:inherit;font:inherit;cursor:pointer}.guardian-prompt-field textarea{width:100%;min-height:96px;box-sizing:border-box;padding:8px 10px;border:1px solid var(--dsw-alias-border-l3,#666);border-radius:6px;background:var(--dsw-specific-menu,Canvas);color:inherit;font:inherit;resize:vertical;line-height:1.45}.guardian-defaults-actions{display:flex;align-items:center;gap:8px;margin-top:4px}`;
+      style.textContent += `.guardian-inherited-note{margin:8px 0 0;font-size:12px;line-height:1.4;color:var(--dsw-alias-label-secondary,inherit);opacity:.85}`;
       document.head.appendChild(style);
       return () => style.remove();
     });
     ctx.inject(['remote','remote.session'], scope=>scope.slots.inject('plugins.bundle.config',()=>scope.slots.register({name:'plugins.bundle.config',id:'dsh-guardian',key:'@devos-dsh/dsh-guardian'},()=>h(Defaults,{remote:scope.remote}))));
-    ctx.inject(['modelDirectories','sessions','uiConversation'], scope => scope.slots.inject('conversation.composer.dock', () => scope.slots.register({
-      name:'conversation.composer.dock', id:'dsh-guardian', order:3,
-      inject:sessionId=>({sessionId,directory:scope.modelDirectories.directoryFor(sessionId),
-        locate:(anchor,entry,active)=>locateEntry(scope,sessionId,anchor,entry,active)})
-    }, props=>h(Controls,{...props,key:props.sessionId}))));
+    ctx.inject(['modelDirectories','sessions','uiConversation'], scope => {
+      // Регистрирует переключатель Guardian в слоте обычной сессии и на стартовом экране нового чата.
+      const registerSlot = name => scope.slots.inject(name, () => scope.slots.register({
+        name, id:'dsh-guardian', order:3,
+        inject:sessionId=>({sessionId,directory:scope.modelDirectories.directoryFor(sessionId),
+          locate:(anchor,entry,active)=>locateEntry(scope,sessionId,anchor,entry,active)})
+      }, props=>h(Controls,{...props,key:props.sessionId})));
+      registerSlot('conversation.composer.dock');
+      registerSlot('conversation.hero.options');
+    });
   }
   return {apply, inject:['slots','connection']};
 }});

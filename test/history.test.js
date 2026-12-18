@@ -82,3 +82,44 @@ test('GET истории возвращает только запрошенны�
   assert.equal((await request('')).status,400);
   assert.equal((await request('?session='+ 'x'.repeat(257))).status,400);
 });
+
+test('GET истории читает выгруженную сессию через sessionQuery.observeSession и освобождает lease', async () => {
+  let route, disposed = 0;
+  const archivedEvents = [assistant, notice];
+  const ctx = {
+    connection:{fetch:{register:r => { route = r; }}},
+    sessions:{get:() => undefined},
+    get: name => {
+      assert.equal(name,'sessionQuery');
+      return {
+        observeSession: async (id, options) => {
+          assert.ok(options.signal instanceof AbortSignal);
+          assert.equal(options.projectionMode,'none');
+          if (id === 'archived') {
+            return {header:{id},events:archivedEvents,[Symbol.dispose](){disposed++;}};
+          }
+          if (id === 'cursor-only') {
+            return {
+              header:{id},
+              cursor:1,
+              data:{readEvents:async (from,to) => { assert.deepEqual([from,to],[0,2]); return archivedEvents; }},
+              [Symbol.dispose](){disposed++;},
+            };
+          }
+          throw Object.assign(new Error(),{code:'SESSION_QUERY_SESSION_NOT_FOUND'});
+        },
+      };
+    },
+  };
+  registerHistory(ctx, {stateOf:()=>empty}, ()=>[]);
+  const request = query => route.fetch(new Request('http://localhost'+route.path+query));
+  const first = await request('?session=archived');
+  assert.equal(first.status,200);
+  assert.deepEqual((await first.json()).map(row=>row.kind),['notice']);
+  assert.equal(disposed,1);
+  const second = await request('?session=cursor-only');
+  assert.equal(second.status,200);
+  assert.deepEqual((await second.json()).map(row=>row.kind),['notice']);
+  assert.equal(disposed,2);
+  assert.equal((await request('?session=missing')).status,404);
+});

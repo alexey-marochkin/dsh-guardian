@@ -58,3 +58,38 @@ test('Навигация дожидается карточки инструме�
   assert.equal(target?.tabIndex,-1,'Найденная карточка передаётся для показа причины Guardian');
   assert.deepEqual(log,['load:1030','outer','inner','focus:tool','scroll:tool']);
 });
+
+test('Клиент регистрирует панель настроек и оба слота чата (dock и hero.options)', () => {
+  const registered = [];
+  const scope = {
+    remote:{},
+    modelDirectories:{directoryFor:id=>({id})},
+    sessions:{binding:()=>({})},
+    uiConversation:{binding:()=>({})},
+    slots:{
+      inject:(name,cb)=>{ registered.push({injected:name, entry:cb()}); },
+      register:(options)=>options,
+    },
+  };
+  const sandbox = {
+    window:{
+      __ModuleLoader__:{
+        load:module=>module.factory(()=>({})).apply({
+          effect(){},
+          inject:(_deps,cb)=>cb(scope),
+        }),
+      },
+    },
+  };
+  vm.runInNewContext(readFileSync(new URL('../client.js',import.meta.url),'utf8'),sandbox);
+  const bySlot = new Map(registered.map(r => [r.injected, r.entry]));
+  assert.equal(bySlot.get('plugins.bundle.config')?.id, 'dsh-guardian');
+  assert.equal(bySlot.get('plugins.bundle.config')?.key, '@devos-dsh/dsh-guardian');
+  for (const slot of ['conversation.composer.dock', 'conversation.hero.options']) {
+    const entry = bySlot.get(slot);
+    assert.equal(entry?.name, slot);
+    assert.equal(entry?.id, 'dsh-guardian');
+    assert.equal(entry?.order, 3);
+    assert.equal(entry?.inject('s1')?.sessionId, 's1');
+  }
+});

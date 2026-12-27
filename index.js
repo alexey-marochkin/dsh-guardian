@@ -37,8 +37,24 @@ export function isSubagentHeader(header) {
   return header.isSeeded !== true;
 }
 
+// Проверяет доступность сервисов надзора в живом контексте DSH и публикует статус в __DEVOS_API_HEALTH__.
+function reportGuardianApiHealth(ctx) {
+  const handles = [
+    { id: 'sessionProjections.register', kind: 'critical', ok: typeof ctx?.sessionProjections?.register === 'function' },
+    { id: 'connection.fetch.register', kind: 'critical', ok: typeof ctx?.connection?.fetch?.register === 'function' },
+    { id: 'llm', kind: 'critical', ok: Boolean(ctx?.llm) },
+  ];
+  const missing = handles.filter(h => !h.ok).map(h => h.id);
+  const store = globalThis.__DEVOS_API_HEALTH__ || (globalThis.__DEVOS_API_HEALTH__ = Object.create(null));
+  store['@devos-dsh/dsh-guardian'] = {
+    ...(store['@devos-dsh/dsh-guardian'] || {}),
+    host: { version: '0.3.3', ok: missing.length === 0, handles, missing, degraded: [], checkedAt: Date.now() },
+  };
+}
+
 // Хранит настройки чатов отдельно от истории и атомарно сохраняет каждую редакцию.
 export async function apply(ctx) {
+  reportGuardianApiHealth(ctx);
   const seq = z.number().int().nonnegative();
   const anchor = z.object({seq, turn:seq, step:seq});
   const history = await ctx.sessionProjections.register({key:'dsh-guardian-history', stateVersion:1,
